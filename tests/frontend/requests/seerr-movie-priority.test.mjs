@@ -126,6 +126,18 @@ test('stock and priority transitions replace rather than nest request groups', a
   assert.equal(parent.querySelector('[data-je-priority-resolution]').dataset.jePriorityResolution, 'standard');
 });
 
+test('movie prebuild key tracks 4k status without changing tv or collection keys', t => {
+  const h = cardHarness(t, null);
+  for (const mediaType of ['movie', 'tv', 'collection']) {
+    const item = { id: 8, mediaType, title: 'Title', mediaInfo: { status: 1, status4k: 1 } };
+    const before = h.JE.jellyseerrUI.cardInputsKey([item]);
+    item.mediaInfo.status4k = 5;
+    const after = h.JE.jellyseerrUI.cardInputsKey([item]);
+    if (mediaType === 'movie') assert.notEqual(after, before);
+    else assert.equal(after, before);
+  }
+});
+
 test('priority badge updates fragment prebuilds before insertion', async t => {
   const h = cardHarness(t, null);
   let resolve;
@@ -238,6 +250,51 @@ test('a stale card refresh does not immediately undo a confirmed request', async
   assert.equal(card.querySelector('.jellyseerr-split-main').dataset.jePriorityResolution, 'standard');
 });
 
+test('acknowledged card confirmation permits later deletion without changing other resolution', async t => {
+  const h = cardHarness(t, { ...capability(), context: 'ctx' });
+  const item = { id: 46, mediaType: 'movie', title: 'Movie', mediaInfo: { status: 3, status4k: 1 } };
+  const card = h.JE.jellyseerrUI.createJellyseerrCard(item, true, true);
+  h.document.body.appendChild(card);
+  await Promise.resolve(); await Promise.resolve();
+  h.document.dispatchEvent(new h.window.CustomEvent('jellyseerr-media-requested', { detail: {
+    tmdbId: '46', mediaType: 'movie', priorityMode: true, is4k: true, requestStatus: 1
+  } }));
+  const scalable = card.querySelector('.cardScalable');
+  scalable.dispatchEvent(new h.window.MouseEvent('mouseover', { bubbles: true }));
+  scalable.dispatchEvent(new h.window.MouseEvent('mouseenter', { bubbles: false }));
+  await Promise.resolve(); await Promise.resolve();
+  const refresh = async status4k => {
+    h.JE.jellyseerrUI.updateJellyseerrResults([{ ...item, mediaInfo: { status: 3, status4k } }], true, true);
+    await Promise.resolve(); await Promise.resolve();
+    return JSON.parse(card.querySelector('.jellyseerr-request-button').dataset.searchResultItem).mediaInfo;
+  };
+  assert.deepEqual({ ...await refresh(1) }, { status: 3, status4k: 2 });
+  assert.deepEqual({ ...await refresh(2) }, { status: 3, status4k: 2 });
+  assert.deepEqual({ ...await refresh(1) }, { status: 3, status4k: 1 });
+  assert.equal(card.querySelector('.jellyseerr-split-main').dataset.jePriorityResolution, '4k');
+});
+
+test('card stale guard expires even without acknowledgement', async t => {
+  const h = cardHarness(t, { ...capability(), context: 'ctx' });
+  let now = 100000;
+  h.window.Date.now = () => now;
+  const item = { id: 47, mediaType: 'movie', title: 'Movie', mediaInfo: { status: 1, status4k: 1 } };
+  const card = h.JE.jellyseerrUI.createJellyseerrCard(item, true, true);
+  h.document.body.appendChild(card);
+  await Promise.resolve(); await Promise.resolve();
+  h.document.dispatchEvent(new h.window.CustomEvent('jellyseerr-media-requested', { detail: {
+    tmdbId: '47', mediaType: 'movie', priorityMode: true, is4k: true, requestStatus: 1
+  } }));
+  const scalable = card.querySelector('.cardScalable');
+  scalable.dispatchEvent(new h.window.MouseEvent('mouseover', { bubbles: true }));
+  scalable.dispatchEvent(new h.window.MouseEvent('mouseenter', { bubbles: false }));
+  await Promise.resolve(); await Promise.resolve();
+  now += 30001;
+  h.JE.jellyseerrUI.updateJellyseerrResults([{ ...item, mediaInfo: { status: 1, status4k: 1 } }], true, true);
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(card.querySelector('.jellyseerr-split-main').dataset.jePriorityResolution, '4k');
+});
+
 test('More Info priority action updates a matching closed card', async t => {
   const priority = { ...capability(), context: 'ctx' };
   const h = cardHarness(t, priority);
@@ -327,6 +384,36 @@ test('More Info keeps both confirmed resolutions when stale reads finish out of 
   assert.equal(data.mediaInfo.status4k, 2);
 });
 
+test('More Info acknowledged confirmation permits later deletion independently', async t => {
+  const h = cardHarness(t, { ...capability(), context: 'ctx' });
+  h.load('jellyseerr/moreinfo/more-info-modal-data.js');
+  const internal = h.JE.internals.moreInfoModal;
+  const data = { id: 34, mediaInfo: { status: 3, status4k: 1 }, jeMoviePriority: { ...capability(), context: 'ctx' } };
+  let response;
+  internal.fetchMediaDetails = async () => internal.state.currentModal ? { id: 34, mediaInfo: { ...response }, jeMoviePriority: data.jeMoviePriority } : data;
+  internal.buildModalContent = () => '';
+  internal.renderActions = () => {};
+  internal.fetchRatings = async () => null;
+  h.load('jellyseerr/moreinfo/more-info-modal-init.js');
+  await h.JE.jellyseerrMoreInfo.open(34, 'movie');
+  response = { status: 3, status4k: 1 };
+  h.document.dispatchEvent(new h.window.CustomEvent('jellyseerr-media-requested', { detail: {
+    tmdbId: '34', mediaType: 'movie', priorityMode: true, is4k: true, requestStatus: 1
+  } }));
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual({ ...data.mediaInfo }, { status: 3, status4k: 2 });
+  const refresh = async status4k => {
+    response = { status: 3, status4k };
+    h.document.dispatchEvent(new h.window.CustomEvent('jellyseerr-priority-refresh', { detail: { tmdbId: '34' } }));
+    await Promise.resolve(); await Promise.resolve();
+  };
+  await refresh(1);
+  assert.deepEqual({ ...data.mediaInfo }, { status: 3, status4k: 2 });
+  await refresh(2);
+  await refresh(1);
+  assert.deepEqual({ ...data.mediaInfo }, { status: 3, status4k: 1 });
+});
+
 test('priority probe refusal does not discard linked movie details', async t => {
   const h = createHarness({ JE: {
     pluginConfig: { JellyseerrEnable4KRequests: true },
@@ -341,6 +428,7 @@ test('priority probe refusal does not discard linked movie details', async t => 
   assert.equal(movie.id, 8);
   assert.equal(movie.jeMoviePriority, null);
   h.JE.jellyseerrAPI.checkUserStatus = async () => ({ active: true, userFound: false });
+  h.expectConsoleError(/Failed to fetch movie details for TMDB ID 8:/);
   await assert.rejects(h.JE.internals.moreInfoModal.fetchMediaDetails(8, 'movie'));
 });
 

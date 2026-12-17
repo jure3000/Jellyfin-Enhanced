@@ -469,7 +469,7 @@
             item.id, item.mediaType, item.title, item.name, item.posterPath, item.voteAverage,
             item.releaseDate, item.firstAirDate, item.collection ? [item.collection.name] : null,
             info ? [
-                info.status, info.jellyfinMediaId, info.jellyfinMediaId4k,
+                info.status, item.mediaType === 'movie' ? info.status4k : null, info.jellyfinMediaId, info.jellyfinMediaId4k,
                 Array.isArray(info.seasons) ? info.seasons.map(s => [s?.seasonNumber, s?.status]) : !!info.seasons,
                 info.downloadStatus?.length, info.downloadStatus4k?.length
             ] : null
@@ -553,7 +553,7 @@
             // never rewrite the other resolution's state.
             if (!media[field] || media[field] === M.UNKNOWN || media[field] === M.DELETED)
                 media[field] = requestStatus === R.PENDING ? M.PENDING : M.PROCESSING;
-            (state.confirmedPriority || (state.confirmedPriority = {}))[field] = media[field];
+            (state.confirmedPriority || (state.confirmedPriority = {}))[field] = { status: media[field], expires: Date.now() + 30000 };
             if (state.priorityActive) internal.setMoviePriorityBadge(card, state.item);
             else refreshPriorityBadge(card, state);
             const button = state.overview?.querySelector('.jellyseerr-request-button');
@@ -569,8 +569,11 @@
             const M = JE.seerrStatus.MEDIA;
             const media = { ...item.mediaInfo };
             for (const [field, confirmed] of Object.entries(state.confirmedPriority)) {
-                if (!media[field] || media[field] === M.UNKNOWN || media[field] === M.DELETED) media[field] = confirmed;
-                else delete state.confirmedPriority[field];
+                // A fresh active status acknowledges the POST, even if it equals
+                // the optimistic value. Otherwise guard stale removals briefly only.
+                if (Date.now() >= confirmed.expires || (media[field] && media[field] !== M.UNKNOWN && media[field] !== M.DELETED))
+                    delete state.confirmedPriority[field];
+                else media[field] = confirmed.status;
             }
             updated = { ...item, mediaInfo: media };
         }

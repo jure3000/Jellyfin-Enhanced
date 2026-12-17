@@ -86,6 +86,10 @@
     // Resolve once per open/refresh, sharing the bounded capability fetch with
     // other cards. While it is pending do not expose a potentially wrong action.
     function configureMoviePriorityOrStock(button, item) {
+        // Keep disabled/no-action movies refreshable after an external removal.
+        button.dataset.tmdbId = String(item.id);
+        button.dataset.mediaType = 'movie';
+        button.dataset.searchResultItem = JSON.stringify(item);
         if (!JE.jellyseerrAPI?.fetchMoviePriority) {
             configureMovieButton(button, item);
             return;

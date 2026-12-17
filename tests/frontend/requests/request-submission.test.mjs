@@ -91,8 +91,11 @@ test('status banners escape upstream HTML and reset on user switch', t => {
   h.switchUser(); h.api.surfaceUserStatusBanner(status); assert.equal(h.toasts.length, 2);
 });
 
-function uiSetup(t, options) {
+function uiSetup(t, options, { optionalPriority = false } = {}) {
   const h = setup(t, options);
+  // Most stock cases use the legacy synchronous path; a separate case below
+  // exercises the real optional capability fetch and stock fallback.
+  if (!optionalPriority) delete h.api.fetchMoviePriority;
   for (const file of ['seerr-status.js', 'ui/ui-icons.js', 'ui/ui-quota.js', 'ui/ui-buttons.js']) h.load(`jellyseerr/${file}`);
   h.button = h.document.createElement('button'); h.document.body.append(h.button);
   h.item = { id: 42, mediaType: 'movie', title: 'Film' };
@@ -103,6 +106,19 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 for (const [active, linked] of [[false, true], [true, false]]) test(`request button blocks offline/unlinked state ${active}/${linked}`, async t => {
   const h = uiSetup(t); h.configure(active, linked); h.button.click(); await flush();
   assert.equal(h.button.disabled, true); assert.equal(h.calls.length, 0);
+});
+
+test('real optional null capability falls back to stock request and submits once', async t => {
+  const gets = [];
+  const h = uiSetup(t, { get: async path => { gets.push(String(path)); return { movieRequestPriority: null }; } }, { optionalPriority: true });
+  h.configure();
+  await flush();
+  assert.ok(gets.some(path => path.includes('movie-request-priority')));
+  assert.equal(h.button.disabled, false);
+  h.button.click(); h.button.click();
+  await flush();
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.calls[0][1].body, { mediaType: 'movie', mediaId: 42 });
 });
 
 // split: the 4K-enabled split button's main half has its own copy of the request handler.
@@ -252,9 +268,14 @@ for (const split of [false, true]) for (const succeeds of [true, false]) test(`l
   const pending = deferred(); const h = uiSetup(t, { config: { JellyseerrEnable4KRequests: split }, post: () => pending.promise }); h.configure();
   if (split) h.button = h.document.querySelector('.jellyseerr-split-main');
   h.button.click(); await flush(); h.configure(false, true);
-  const offlineLabel = h.button.textContent;
+  const offline = h.document.querySelector('.jellyseerr-request-button');
+  assert.ok(offline?.isConnected);
+  assert.equal(offline.disabled, true);
+  assert.match(offline.textContent, /jellyseerr_btn_offline/);
+  const offlineLabel = offline.textContent;
   if (succeeds) pending.resolve({ id: 7 }); else pending.reject({ status: 500, responseJSON: { message: 'old failure' } });
-  await flush(); assert.equal(h.button.disabled, true); assert.equal(h.button.textContent, offlineLabel);
+  await flush(); assert.equal(offline.disabled, true); assert.equal(offline.textContent, offlineLabel);
+  assert.equal(h.document.querySelector('.jellyseerr-request-button'), offline);
 });
 
 // Already requested, partial, available and blocked media show a disabled button that cannot submit;

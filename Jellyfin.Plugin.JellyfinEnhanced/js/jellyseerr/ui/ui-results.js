@@ -479,12 +479,13 @@
 
             // Simple check: compare JSON strings of mediaInfo
             const oldMediaInfo = JSON.parse(oldItemJSON).mediaInfo;
-            const newMediaInfo = newItem.mediaInfo;
-            if (JSON.stringify(oldMediaInfo) !== JSON.stringify(newMediaInfo)) {
+            // Process every movie response, including an equal acknowledgement,
+            // so a later authoritative removal is not masked indefinitely.
+            const currentItem = mediaType === 'movie'
+                ? (internal.updatePriorityCardItem?.(button.closest('.jellyseerr-card'), newItem) || newItem)
+                : newItem;
+            if (JSON.stringify(oldMediaInfo) !== JSON.stringify(currentItem.mediaInfo)) {
                 console.log(`${logPrefix} Status change detected for TMDB ID ${tmdbId}. Updating button.`);
-                const currentItem = mediaType === 'movie'
-                    ? (internal.updatePriorityCardItem?.(button.closest('.jellyseerr-card'), newItem) || newItem)
-                    : newItem;
                 internal.configureRequestButton(button, currentItem, isJellyseerrActive, jellyseerrUserFound);
 
                 // If the popover for this item is currently visible, update it

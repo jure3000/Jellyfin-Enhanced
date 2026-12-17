@@ -209,6 +209,7 @@ function showModal(data, mediaType) {
     // different card. Refresh real Seerr state; never invent a fallback status.
     if (mediaType === 'movie') {
         let movieRequestRevision = 0;
+        const confirmedPriority = {};
         const handleMovieRequest = async (e) => {
             const epoch = JE.session?.getEpoch?.();
             const currentSession = () => epoch === undefined || JE.session?.isCurrent?.(epoch) === true;
@@ -216,7 +217,6 @@ function showModal(data, mediaType) {
                 || String(e.detail?.tmdbId) !== String(data.id)) return;
             if (state.currentModal !== modal || modal._isClosing) return;
             let confirmedField = null;
-            let confirmedStatus = null;
             if (e.type === 'jellyseerr-media-requested') {
                 const R = JE.seerrStatus.REQUEST, M = JE.seerrStatus.MEDIA;
                 if ([R.PENDING, R.APPROVED, R.COMPLETED].includes(e.detail.requestStatus)) {
@@ -224,27 +224,21 @@ function showModal(data, mediaType) {
                     const media = data.mediaInfo || (data.mediaInfo = {});
                     if (!media[confirmedField] || media[confirmedField] === M.UNKNOWN || media[confirmedField] === M.DELETED)
                         media[confirmedField] = e.detail.requestStatus === R.PENDING ? M.PENDING : M.PROCESSING;
-                    confirmedStatus = media[confirmedField];
+                    confirmedPriority[confirmedField] = { status: media[confirmedField], expires: Date.now() + 30000 };
                     internal.renderActions(data, mediaType);
                 }
             }
             const revision = ++movieRequestRevision;
-            const previousMedia = data.mediaInfo;
             try {
                 const fresh = await internal.fetchMediaDetails(data.id, 'movie');
                 if (state.currentModal !== modal || modal._isClosing || !currentSession() || revision !== movieRequestRevision || !fresh?.mediaInfo) return;
-                if (confirmedField && previousMedia) {
-                    const M = JE.seerrStatus.MEDIA;
-                    for (const field of ['status', 'status4k']) {
-                        if ([M.PENDING, M.PROCESSING, M.AVAILABLE, M.PARTIALLY_AVAILABLE].includes(previousMedia[field])
-                            && (!fresh.mediaInfo[field] || fresh.mediaInfo[field] === M.UNKNOWN || fresh.mediaInfo[field] === M.DELETED))
-                            fresh.mediaInfo[field] = previousMedia[field];
-                    }
+                const M = JE.seerrStatus.MEDIA;
+                for (const [field, confirmed] of Object.entries(confirmedPriority)) {
+                    const value = fresh.mediaInfo[field];
+                    if (Date.now() >= confirmed.expires || (value && value !== M.UNKNOWN && value !== M.DELETED))
+                        delete confirmedPriority[field];
+                    else fresh.mediaInfo[field] = confirmed.status;
                 }
-                if (confirmedField && (!fresh.mediaInfo[confirmedField]
-                    || fresh.mediaInfo[confirmedField] === JE.seerrStatus.MEDIA.UNKNOWN
-                    || fresh.mediaInfo[confirmedField] === JE.seerrStatus.MEDIA.DELETED))
-                    fresh.mediaInfo[confirmedField] = confirmedStatus;
                 data.mediaInfo = fresh.mediaInfo;
                 data.jeMoviePriority = fresh.jeMoviePriority;
                 internal.renderActions(data, mediaType);
