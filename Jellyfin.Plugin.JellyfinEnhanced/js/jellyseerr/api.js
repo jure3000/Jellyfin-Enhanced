@@ -14,6 +14,55 @@
     let cachedUserStatusAt = 0;
     const NEGATIVE_USER_STATUS_TTL_MS = 60 * 1000;
 
+    // One short-lived optional capability per signed-in session. Do not retain
+    // failures indefinitely: a stock server may later be upgraded/configured.
+    let moviePriorityCache = null;
+    let moviePriorityCachedAt = 0;
+    let moviePriorityFlight = null;
+    let moviePriorityEpoch = 0;
+    let prioritySessionEpoch = 0;
+    const MOVIE_PRIORITY_TTL_MS = 30 * 1000;
+    const inFlightPriorityRequests = new Set();
+    api.isPriorityRequestInFlight = (id, is4k) => {
+        const key = `${id}:${is4k ? '4k' : 'standard'}`;
+        return inFlightPriorityRequests.has(`${prioritySessionEpoch}:${key}`);
+    };
+
+    function clearMoviePriority() {
+        moviePriorityEpoch++;
+        moviePriorityCache = null;
+        moviePriorityCachedAt = 0;
+        moviePriorityFlight = null;
+    }
+    JE.session?.onUserChange('jellyseerr-movie-priority', () => {
+        prioritySessionEpoch++;
+        clearMoviePriority();
+    });
+
+    api.fetchMoviePriority = function() {
+        if (moviePriorityCachedAt && Date.now() - moviePriorityCachedAt < MOVIE_PRIORITY_TTL_MS) {
+            return Promise.resolve(moviePriorityCache);
+        }
+        if (moviePriorityFlight) return moviePriorityFlight;
+        const epoch = moviePriorityEpoch;
+        const flight = get('/movie-request-priority', { skipCache: true, skipRetry: true })
+            .then(result => result?.movieRequestPriority || null)
+            .catch(error => {
+                if (error?.status === 401 || error?.status === 403) throw error;
+                return null;
+            })
+            .then(result => {
+                if (epoch !== moviePriorityEpoch) return null;
+                moviePriorityCache = result;
+                moviePriorityCachedAt = Date.now();
+                return result;
+            }).finally(() => {
+                if (moviePriorityFlight === flight) moviePriorityFlight = null;
+            });
+        moviePriorityFlight = flight;
+        return flight;
+    };
+
     // Cache for override rules
     let cachedOverrideRules = null;
     let overrideRulesCachedAt = 0;
@@ -169,9 +218,9 @@
      * @param {'movie'|'tv'} mediaType
      * @param {boolean} is4k
      */
-    function emitMediaRequested(tmdbId, mediaType, is4k = false) {
+    function emitMediaRequested(tmdbId, mediaType, is4k = false, priorityMode = false) {
         document.dispatchEvent(new CustomEvent('jellyseerr-media-requested', {
-            detail: { tmdbId: String(tmdbId), mediaType: String(mediaType || '').toLowerCase(), is4k: !!is4k }
+            detail: { tmdbId: String(tmdbId), mediaType: String(mediaType || '').toLowerCase(), is4k: !!is4k, ...(priorityMode ? { priorityMode: true } : {}) }
         }));
 
         if (String(mediaType || '').toLowerCase() === 'tv') {
@@ -308,6 +357,7 @@
     api.clearUserStatusCache = function() {
         cachedUserStatus = null;
         cachedUserStatusAt = 0;
+        clearMoviePriority();
     };
 
     /**
@@ -615,7 +665,8 @@
      * @param {number|null} [tvdbId=null] - Manually matched TVDB id for TV shows TMDB has none for (#653).
      * @returns {Promise<any>}
      */
-    api.requestMedia = async function(tmdbId, mediaType, advancedSettings = {}, is4k = false, mediaData = null, tvdbId = null) {
+    api.requestMedia = async function(tmdbId, mediaType, advancedSettings = {}, is4k = false, mediaData = null, tvdbId = null, priorityContext = null) {
+        const requestSessionEpoch = prioritySessionEpoch;
         // Apply override rules if no advanced settings are provided and media data is available
         if (Object.keys(advancedSettings).length === 0 && mediaData) {
             const overrideSettings = await api.evaluateOverrideRules(mediaData, mediaType, is4k);
@@ -631,15 +682,43 @@
             ...advancedSettings,
             ...(mediaType === 'tv' ? { seasons: 'all' } : {}),
             ...(mediaType === 'tv' && tvdbId ? { tvdbId } : {}),
-            ...(is4k ? { is4k: true } : {})
+            ...(priorityContext && mediaType === 'movie' ? { is4k: !!is4k } : (is4k ? { is4k: true } : {}))
         };
 
-        const result = await post('/request', body);
+        let result;
+        if (priorityContext && mediaType === 'movie') {
+            const priorityKey = `${requestSessionEpoch}:${tmdbId}:${is4k ? '4k' : 'standard'}`;
+            if (requestSessionEpoch !== prioritySessionEpoch) throw new Error('Session changed');
+            if (api.isPriorityRequestInFlight(tmdbId, is4k)) throw new Error('Request already in progress');
+            inFlightPriorityRequests.add(priorityKey);
+            try {
+                result = await JE.core.api.plugin('/jellyseerr/request/priority', {
+                    method: 'POST', body, skipRetry: true,
+                    headers: { 'X-JE-Priority-Context': priorityContext }
+                });
+                // A 2xx without the created request's identity and mode is not
+                // enough to claim success or announce a status to other cards.
+                if (!result || !result.id || result.is4k !== !!is4k
+                    || ![JE.seerrStatus.REQUEST.PENDING, JE.seerrStatus.REQUEST.APPROVED, JE.seerrStatus.REQUEST.COMPLETED].includes(result.status)) {
+                    throw new Error('Uncertain or unsuccessful request response');
+                }
+            } catch (error) {
+                if (requestSessionEpoch === prioritySessionEpoch) {
+                    invalidateRequestCaches(tmdbId, mediaType);
+                }
+                throw error;
+            } finally {
+                inFlightPriorityRequests.delete(priorityKey);
+            }
+        } else {
+            result = await post('/request', body);
+        }
 
+        if (priorityContext && requestSessionEpoch !== prioritySessionEpoch) return result;
         // Add to watchlist after successful request
         if (result) {
             invalidateRequestCaches(tmdbId, mediaType);
-            emitMediaRequested(tmdbId, mediaType, is4k);
+            emitMediaRequested(tmdbId, mediaType, is4k, !!priorityContext && mediaType === 'movie');
             JE.helpers.trackUsage('seerr.request_submitted');
             try {
                 await api.addToWatchlist(tmdbId, mediaType);

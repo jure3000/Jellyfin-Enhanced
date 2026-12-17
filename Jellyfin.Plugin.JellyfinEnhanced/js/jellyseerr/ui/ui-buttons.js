@@ -14,6 +14,7 @@
     const DisplayStatus = JE.seerrStatus.DISPLAY;
     const icons = internal.icons; // requires ui-icons.js to be loaded first
     const requestHandlers = new WeakMap();
+    const priorityRenders = new WeakMap();
 
     // TV: older engines drop focus to <body> when the focused button is disabled; keep it on the card's poster.
     function disableKeepingFocus(button) {
@@ -33,6 +34,8 @@
     function configureRequestButton(button, item, isJellyseerrActive, jellyseerrUserFound) {
         // Results can refresh the same button with new data or a new user status.
         // Remove the old closure so one click cannot submit twice or use stale media.
+        priorityRenders.delete(button);
+        button.hidden = false;
         const previousHandler = requestHandlers.get(button);
         if (previousHandler) {
             button.removeEventListener('click', previousHandler);
@@ -61,9 +64,178 @@
             const overallStatus = seasonAnalysis ? seasonAnalysis.overallStatus : (item.mediaInfo ? item.mediaInfo.status : 1);
             configureTvShowButton(button, overallStatus, seasonAnalysis, item);
         } else {
-            configureMovieButton(button, item);
+            configureMoviePriorityOrStock(button, item);
         }
     }
+
+    // Resolve once per open/refresh, sharing the bounded capability fetch with
+    // other cards. While it is pending do not expose a potentially wrong action.
+    function configureMoviePriorityOrStock(button, item) {
+        if (!JE.jellyseerrAPI?.fetchMoviePriority) {
+            configureMovieButton(button, item);
+            return;
+        }
+        const token = {};
+        const sessionEpoch = JE.session?.getEpoch?.();
+        const isCurrentSession = () => sessionEpoch === undefined || JE.session?.isCurrent?.(sessionEpoch) === true;
+        priorityRenders.set(button, token);
+        button.disabled = true;
+        button.textContent = JE.t('jellyseerr_btn_requesting');
+        JE.jellyseerrAPI.fetchMoviePriority().then(capability => {
+            if (priorityRenders.get(button) !== token || !button.parentNode || !isCurrentSession()) return;
+            const actions = JE.seerrStatus.moviePriorityActions(capability, item.mediaInfo, !!JE.pluginConfig.JellyseerrEnable4KRequests);
+            if (actions === null || typeof capability?.context !== 'string' || !capability.context) {
+                const priorGroup = button.closest('[data-je-priority-group]');
+                if (priorGroup) priorGroup.replaceWith(button);
+                configureMovieButton(button, item);
+                return;
+            }
+            const card = button.closest('.jellyseerr-card');
+            if (card && item.mediaInfo) {
+                const media = item.mediaInfo;
+                const M = JE.seerrStatus.MEDIA;
+                const combined = media.status === M.BLOCKED ? M.BLOCKED :
+                    [M.AVAILABLE, M.PROCESSING, M.PENDING, M.PARTIALLY_AVAILABLE, M.DELETED]
+                        .find(status => status === media.status || status === media.status4k) ?? media.status;
+                internal.setStatusBadge(card, { ...item, mediaInfo: { ...media, status: combined } });
+                const badge = card.querySelector('.jellyseerr-status-badge');
+                if (badge) badge.title = combined === media.status4k && combined !== media.status ? '4K' : '';
+            }
+            renderPriorityMovieButton(button, item, capability, actions);
+        }).catch(() => {
+            // An error while rendering an active capability must not expose a
+            // stock action that ignores its resolution or permission checks.
+            if (priorityRenders.get(button) === token && button.parentNode && isCurrentSession()) {
+                button.disabled = true;
+                button.textContent = JE.t('jellyseerr_btn_error');
+            }
+        });
+    }
+
+    function renderPriorityMovieButton(button, item, capability, actions) {
+        const allowed = actions;
+        if (allowed.length === 0) {
+            const previousGroup = button.closest('[data-je-priority-group]');
+            if (previousGroup) {
+                if (state.active4KPopup?.jeSourceGroup === previousGroup) internal.hide4KPopup();
+                previousGroup.replaceWith(button);
+            }
+            button.disabled = true;
+            const media = item.mediaInfo || {};
+            if (media.status === MediaStatus.AVAILABLE || media.status4k === MediaStatus.AVAILABLE) {
+                button.className = 'jellyseerr-request-button jellyseerr-button-available';
+                button.textContent = JE.t('jellyseerr_btn_available');
+            } else {
+                button.hidden = true;
+            }
+            return;
+        }
+        const group = document.createElement('div');
+        group.className = 'jellyseerr-button-group';
+        group.dataset.jePriorityGroup = 'true';
+        const label = resolution => {
+            const key = resolution === '4k' ? 'jellyseerr_btn_request_4k' : 'jellyseerr_btn_request_standard';
+            const text = JE.t(key);
+            return text && text !== key ? text : (resolution === '4k' ? 'Request in 4K' : 'Request Standard');
+        };
+        const makeAction = (resolution, isMain) => {
+            const action = document.createElement('button');
+            action.type = 'button';
+            action.className = isMain ? 'jellyseerr-request-button jellyseerr-split-main jellyseerr-button-request' : 'jellyseerr-4k-popup-item';
+            action.textContent = label(resolution);
+            action.dataset.tmdbId = String(item.id);
+            action.dataset.mediaType = 'movie';
+            action.dataset.jePriorityResolution = resolution;
+            if (isMain) action.dataset.searchResultItem = JSON.stringify(item);
+            action.addEventListener('click', async event => {
+                event.preventDefault();
+                event.stopPropagation();
+                const is4k = resolution === '4k';
+                const epoch = JE.session?.getEpoch?.();
+                const current = () => epoch === undefined || JE.session?.isCurrent?.(epoch) === true;
+                if (action.disabled || JE.jellyseerrAPI.isPriorityRequestInFlight?.(item.id, is4k)) return;
+                internal.hide4KPopup();
+                if (JE.jellyseerrAPI.shouldShowAdvanced()) {
+                    ui.showMovieRequestModal(item.id, item.title || item.name, item, is4k, capability.context);
+                    return;
+                }
+                disableKeepingFocus(action);
+                action.textContent = JE.t('jellyseerr_btn_requesting');
+                try {
+                    await JE.jellyseerrAPI.requestMedia(item.id, 'movie', {}, is4k, item, null, capability.context);
+                    if (!current()) return;
+                    action.textContent = JE.t('jellyseerr_btn_requested');
+                } catch (error) {
+                    if (!current()) return;
+                    JE.toast(JE.t('jellyseerr_btn_error'), 3000);
+                    if (ui.isQuotaError?.(error)) await ui.showQuotaErrorDialog(error, 'movie');
+                    try {
+                        const fresh = await JE.jellyseerrAPI.fetchMovieDetails(item.id, { skipCache: true });
+                        if (current() && fresh?.mediaInfo && group.isConnected) {
+                            item.mediaInfo = fresh.mediaInfo;
+                            const updated = JE.seerrStatus.moviePriorityActions(capability, item.mediaInfo, !!JE.pluginConfig.JellyseerrEnable4KRequests);
+                            const main = group.querySelector('.jellyseerr-split-main');
+                            if (updated && main) renderPriorityMovieButton(main, item, capability, updated);
+                        }
+                    } catch (_) { /* Keep last known state; an error is not proof of failure. */ }
+                    if (!current()) return;
+                    if (action.isConnected) {
+                        action.disabled = false;
+                        action.textContent = label(resolution);
+                    }
+                    document.dispatchEvent(new CustomEvent('jellyseerr-priority-refresh', { detail: { tmdbId: String(item.id) } }));
+                }
+            });
+            return action;
+        };
+        group.appendChild(makeAction(allowed[0], true));
+        if (allowed.length > 1) {
+            const arrow = document.createElement('button');
+            arrow.type = 'button';
+            arrow.className = 'jellyseerr-split-arrow';
+            arrow.dataset.tmdbId = String(item.id);
+            arrow.dataset.jePriorityResolution = allowed[1];
+            arrow.title = label(allowed[1]);
+            arrow.setAttribute('aria-label', label(allowed[1]));
+            arrow.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M5 9l7 7 7-7z"/></svg>';
+            arrow.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (state.active4KPopup?.jeSourceGroup === group) { internal.hide4KPopup(); return; }
+                internal.hide4KPopup();
+                const popup = document.createElement('div');
+                popup.className = 'jellyseerr-4k-popup';
+                popup.jeSourceGroup = group;
+                popup.jeOpenedAt = Date.now();
+                const alternate = makeAction(allowed[1], false);
+                popup.appendChild(alternate);
+                const dialog = group.closest('.jellyseerr-more-info-modal, .je-more-info-modal, [role="dialog"]');
+                (dialog || document.body).appendChild(popup);
+                state.active4KPopup = popup;
+                popup.style.position = 'fixed';
+                internal.position4KPopup(popup);
+                popup.addEventListener('keydown', e => {
+                    if (e.key === 'Escape' || e.key === 'Backspace') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        internal.hide4KPopup();
+                        arrow.focus();
+                    }
+                });
+                requestAnimationFrame(() => { popup.classList.add('show'); if (JE.core.ui.isTvLayout()) alternate.focus(); });
+            });
+            group.appendChild(arrow);
+        }
+        const priorGroup = button.closest('[data-je-priority-group]');
+        if (priorGroup) {
+            if (state.active4KPopup?.jeSourceGroup === priorGroup) internal.hide4KPopup();
+            priorGroup.replaceWith(group);
+        } else {
+            button.replaceWith(group);
+        }
+    }
+
+    ui.renderPriorityMovieButton = renderPriorityMovieButton;
 
     /**
      * Configures button for collections.

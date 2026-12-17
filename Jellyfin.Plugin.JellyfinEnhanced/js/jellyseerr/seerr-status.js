@@ -32,6 +32,41 @@
 
     const M = seerrStatus.MEDIA;
 
+    /**
+     * Order eligible movie resolutions. Null means the optional capability is
+     * invalid or unavailable and the caller must keep the existing UI path.
+     * Capability categories and permissions must come from the same Seerr
+     * context as the eventual request, not from inferred media availability.
+     */
+    seerrStatus.moviePriorityActions = function(capability, mediaInfo, movie4kEnabled) {
+        const validResolution = value => value === '4k' || value === 'standard';
+        if (!capability || !validResolution(capability.primary)
+            || !(capability.secondary === null || validResolution(capability.secondary))
+            || capability.secondary === capability.primary
+            || !Array.isArray(capability.availableResolutions)
+            || capability.availableResolutions.some(value => !validResolution(value))
+            || !capability.availableResolutions.includes(capability.primary)
+            || (capability.secondary !== null && !capability.availableResolutions.includes(capability.secondary))
+            || typeof capability.canRequest4k !== 'boolean'
+            || typeof capability.canRequestStandard !== 'boolean'
+            || typeof movie4kEnabled !== 'boolean') return null;
+
+        const media = mediaInfo || {};
+        if (media.status === M.BLOCKED) return [];
+        const order = capability.primary === '4k' ? ['4k', 'standard'] : ['standard', '4k'];
+        return order.filter(resolution => {
+            const is4k = resolution === '4k';
+            if (!capability.availableResolutions.includes(resolution)
+                || (is4k && (!movie4kEnabled || !capability.canRequest4k))
+                || (!is4k && !capability.canRequestStandard)) return false;
+            const status = is4k ? media.status4k : media.status;
+            const downloads = is4k ? media.downloadStatus4k : media.downloadStatus;
+            if (!seerrStatus.isRequestable(status, Array.isArray(downloads) && downloads.length > 0)) return false;
+            return !(status === M.DELETED && Array.isArray(media.requests)
+                && media.requests.some(request => request?.is4k === is4k && request?.status === seerrStatus.REQUEST.PENDING));
+        });
+    };
+
     // ── Display state ────────────────────────────────────────────────────────
 
     // Canonical UI display states. PROCESSING vs REQUESTED distinguishes

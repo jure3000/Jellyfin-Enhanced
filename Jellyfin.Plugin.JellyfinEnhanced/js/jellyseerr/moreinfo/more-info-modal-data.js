@@ -92,6 +92,17 @@ async function fetchMediaDetails(tmdbId, mediaType) {
             });
         }
 
+        if (data && mediaType === 'movie' && JE.jellyseerrAPI?.fetchMoviePriority) {
+            const priority = await JE.jellyseerrAPI.fetchMoviePriority();
+            // In active mode raw Seerr status is authoritative: a shared or
+            // absent Jellyfin id does not mean the 4K category is unavailable.
+            if (JE.seerrStatus.moviePriorityActions(priority, data?.mediaInfo, !!JE.pluginConfig.JellyseerrEnable4KRequests) !== null
+                && typeof priority?.context === 'string' && priority.context) {
+                data.jeMoviePriority = priority;
+                return data;
+            }
+        }
+        if (data && mediaType === 'movie') data.jeMoviePriority = null;
         sanitizeMediaInfo4kStatus(data);
         return data;
     } catch (error) {

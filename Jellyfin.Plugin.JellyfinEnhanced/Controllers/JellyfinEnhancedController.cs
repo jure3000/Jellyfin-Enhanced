@@ -115,6 +115,11 @@ namespace Jellyfin.Plugin.JellyfinEnhanced.Controllers
         // shares a download with one from before it, and a lookup that started before a clear does
         // not write its answer into the user caches, which may come from the old Seerr server.
         private static long _userCacheGeneration;
+        // A browser may survive a plugin restart, while the generation counter
+        // starts over. The random process epoch prevents stale context reuse.
+        private static readonly string _priorityProcessEpoch = Guid.NewGuid().ToString("N");
+        private static string PriorityContext(long generation)
+            => _priorityProcessEpoch + ":" + generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
         // How long a queued user-list download waits for the one ahead of it to end before it is
         // sent anyway, so a Seerr that does not answer delays a queued lookup by this much at most.
@@ -1217,7 +1222,7 @@ namespace Jellyfin.Plugin.JellyfinEnhanced.Controllers
             }
         }
 
-        private async Task<IActionResult> ProxyJellyseerrRequest(string apiPath, HttpMethod method, string? content = null)
+        private async Task<IActionResult> ProxyJellyseerrRequest(string apiPath, HttpMethod method, string? content = null, string? priorityContext = null, bool priorityIs4k = false)
         {
             // Propagate client disconnects (superseded search queries, page
             // navigations) to the upstream Seerr/TMDB call so we stop doing
@@ -1308,8 +1313,12 @@ namespace Jellyfin.Plugin.JellyfinEnhanced.Controllers
                         // POST /api/v1/request — make a request
                         if (method == HttpMethod.Post && apiPath.StartsWith("/api/v1/request", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (!JellyseerrPermissionHelper.HasAnyPermission(perms,
-                                JellyseerrPermission.REQUEST | JellyseerrPermission.REQUEST_MOVIE | JellyseerrPermission.REQUEST_TV))
+                            var allowed = priorityContext == null
+                                ? JellyseerrPermission.REQUEST | JellyseerrPermission.REQUEST_MOVIE | JellyseerrPermission.REQUEST_TV
+                                : priorityIs4k
+                                    ? JellyseerrPermission.REQUEST_4K | JellyseerrPermission.REQUEST_4K_MOVIE
+                                    : JellyseerrPermission.REQUEST | JellyseerrPermission.REQUEST_MOVIE;
+                            if (!JellyseerrPermissionHelper.HasAnyPermission(perms, allowed))
                                 return StatusCode(403, new { code = "no_request_permission", message = "You do not have permission to make requests in Seerr." });
 
                             if (content != null && !JellyseerrPermissionHelper.HasAnyPermission(perms, AdvancedRequestPermissions))
@@ -1392,6 +1401,13 @@ namespace Jellyfin.Plugin.JellyfinEnhanced.Controllers
             }
 
             var urls = config.JellyseerrUrls.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            if (priorityContext != null)
+            {
+                urls = urls.Where(url => !string.IsNullOrWhiteSpace(url)).ToArray();
+                if (urls.Length != 1 || !priorityContext.StartsWith(PriorityContext(Interlocked.Read(ref _userCacheGeneration)) + ":", StringComparison.Ordinal)
+                    || !ReferenceEquals(config, JellyfinEnhanced.Instance?.Configuration))
+                    return Conflict(new { code = "priority_context_changed", message = "Request settings changed. Refresh and try again." });
+            }
             var httpClient = Helpers.Jellyseerr.SeerrHttpHelper.CreateClient(_httpClientFactory);
             httpClient.Timeout = TimeSpan.FromSeconds(15);
 
@@ -2106,6 +2122,130 @@ namespace Jellyfin.Plugin.JellyfinEnhanced.Controllers
             return ProxyJellyseerrRequest(path, HttpMethod.Get);
         }
 
+        [HttpGet("jellyseerr/movie-request-priority")]
+        [Authorize]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public Task<IActionResult> GetMovieRequestPriority() => GetMovieRequestPriorityCore(null, false);
+
+        private async Task<IActionResult> GetMovieRequestPriorityCore(int? selectedServerId, bool selectedIs4k)
+        {
+            // A user lookup, two capability reads, media reads and the eventual
+            // write must not accidentally refer to different Seerr instances.
+            // Multi-URL configurations retain the pre-existing request UI.
+            var generation = Interlocked.Read(ref _userCacheGeneration);
+            var config = JellyfinEnhanced.Instance?.Configuration;
+            if (config == null || !config.JellyseerrEnabled || string.IsNullOrWhiteSpace(config.JellyseerrUrls)
+                || string.IsNullOrWhiteSpace(config.JellyseerrApiKey))
+                return Ok(new { movieRequestPriority = (object?)null });
+
+            var urls = config.JellyseerrUrls.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(url => url.Trim()).Where(url => url.Length > 0).ToArray();
+            if (urls.Length != 1) return Ok(new { movieRequestPriority = (object?)null });
+
+            var userId = UserHelper.GetCurrentUserId(User)?.ToString();
+            if (string.IsNullOrEmpty(userId)) return Forbid();
+            if (IsJellyseerrImportBlocked(userId, config)) return Forbid();
+            // This read-only capability probe must not import users.
+            var user = await GetJellyseerrUser(userId, allowAutoImport: false);
+            if (user == null) return Forbid();
+
+            var client = SeerrHttpHelper.CreateClient(_httpClientFactory);
+            client.Timeout = TimeSpan.FromSeconds(15);
+            var baseUrl = urls[0].TrimEnd('/');
+            try
+            {
+                async Task<(string? Json, SeerrError? Error)> ReadCapability(string path)
+                {
+                    var uri = baseUrl + path;
+                    using var request = SeerrHttpHelper.BuildRequest(HttpMethod.Get, uri, config.JellyseerrApiKey, user.Id.ToString());
+                    using var response = await client.SendAsync(request, HttpContext.RequestAborted);
+                    return await SeerrHttpHelper.ReadResponseAsync(response, uri, HttpContext.RequestAborted);
+                }
+
+                var priority = await ReadCapability("/api/v1/service/movie-request-priority");
+                if (priority.Error != null || priority.Json == null)
+                {
+                    if (priority.Error?.HttpStatus is 401 or 403) return StatusCode(priority.Error.HttpStatus);
+                    return Ok(new { movieRequestPriority = (object?)null });
+                }
+                var radarr = await ReadCapability("/api/v1/service/radarr");
+                if (radarr.Error != null || radarr.Json == null)
+                {
+                    if (radarr.Error?.HttpStatus is 401 or 403) return StatusCode(radarr.Error.HttpStatus);
+                    return Ok(new { movieRequestPriority = (object?)null });
+                }
+                using var priorityDoc = JsonDocument.Parse(priority.Json);
+                using var radarrDoc = JsonDocument.Parse(radarr.Json);
+                if (priorityDoc.RootElement.ValueKind != JsonValueKind.Object
+                    || !priorityDoc.RootElement.TryGetProperty("movieRequestPriority", out var roles)
+                    || roles.ValueKind != JsonValueKind.Object
+                    || !roles.TryGetProperty("primary", out var primaryValue)
+                    || primaryValue.ValueKind != JsonValueKind.String
+                    || !roles.TryGetProperty("secondary", out var secondaryValue)
+                    || (secondaryValue.ValueKind != JsonValueKind.String && secondaryValue.ValueKind != JsonValueKind.Null)
+                    || radarrDoc.RootElement.ValueKind != JsonValueKind.Array)
+                    return Ok(new { movieRequestPriority = (object?)null });
+
+                var primary = primaryValue.GetString();
+                var secondary = secondaryValue.ValueKind == JsonValueKind.Null ? null : secondaryValue.GetString();
+                bool ValidRole(string? role) => role is "4k" or "standard";
+                if (!ValidRole(primary) || (secondary != null && !ValidRole(secondary)) || secondary == primary)
+                    return Ok(new { movieRequestPriority = (object?)null });
+                var available = new HashSet<string>(StringComparer.Ordinal);
+                var defaultServers = new List<string>();
+                var selectedServerMatches = selectedServerId == null;
+                foreach (var server in radarrDoc.RootElement.EnumerateArray())
+                {
+                    if (server.ValueKind != JsonValueKind.Object
+                        || !server.TryGetProperty("isDefault", out var isDefault)
+                        || !server.TryGetProperty("is4k", out var is4k)
+                        || isDefault.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+                        || is4k.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        return Ok(new { movieRequestPriority = (object?)null });
+                    if (isDefault.GetBoolean())
+                    {
+                        if (!server.TryGetProperty("id", out var defaultId) || defaultId.ValueKind != JsonValueKind.Number || !defaultId.TryGetInt32(out var defaultNumber))
+                            return Ok(new { movieRequestPriority = (object?)null });
+                        var category = is4k.GetBoolean() ? "4k" : "standard";
+                        available.Add(category);
+                        defaultServers.Add($"{category}:{defaultNumber}");
+                    }
+                    if (selectedServerId != null && server.TryGetProperty("id", out var id)
+                        && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out var idNumber) && idNumber == selectedServerId.Value
+                        && is4k.GetBoolean() == selectedIs4k)
+                        selectedServerMatches = true;
+                }
+                if (!selectedServerMatches || !available.Contains(primary!) || (secondary != null && !available.Contains(secondary)))
+                    return Ok(new { movieRequestPriority = (object?)null });
+                // A concurrent config save invalidates the response, even if a
+                // previous user's lookup or HTTP request completed afterwards.
+                if (generation != Interlocked.Read(ref _userCacheGeneration)
+                    || !ReferenceEquals(config, JellyfinEnhanced.Instance?.Configuration))
+                    return Ok(new { movieRequestPriority = (object?)null });
+                bool Has(JellyseerrPermission permission) => JellyseerrPermissionHelper.HasAnyPermission(user.Permissions, JellyseerrPermission.ADMIN | permission);
+                var canStandard = Has(JellyseerrPermission.REQUEST | JellyseerrPermission.REQUEST_MOVIE);
+                var can4k = Has(JellyseerrPermission.REQUEST_4K | JellyseerrPermission.REQUEST_4K_MOVIE);
+                defaultServers.Sort(StringComparer.Ordinal);
+                var defaultsHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(",", defaultServers))));
+                var context = $"{PriorityContext(generation)}:{primary}:{secondary ?? "-"}:{available.Contains("standard")}:{available.Contains("4k")}:{canStandard}:{can4k}:{defaultsHash}";
+                return Ok(new { movieRequestPriority = new {
+                    primary, secondary, availableResolutions = available.ToArray(),
+                    canRequestStandard = canStandard,
+                    canRequest4k = can4k,
+                    context
+                } });
+            }
+            catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+            {
+                return StatusCode(499);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
+            {
+                // Unsupported or temporarily unavailable is normal; no per-card logging.
+                return Ok(new { movieRequestPriority = (object?)null });
+            }
+        }
+
         [HttpGet("jellyseerr/sonarr")]
         [Authorize]
         public Task<IActionResult> GetSonarrInstances()
@@ -2255,9 +2395,50 @@ namespace Jellyfin.Plugin.JellyfinEnhanced.Controllers
 
         [HttpPost("jellyseerr/request")]
         [Authorize]
-        public async Task<IActionResult> JellyseerrRequest([FromBody] JsonElement requestBody)
+        public Task<IActionResult> JellyseerrRequest([FromBody] JsonElement requestBody)
+            => JellyseerrRequestCore(requestBody, null, false);
+
+        [HttpPost("jellyseerr/request/priority")]
+        [Authorize]
+        public async Task<IActionResult> JellyseerrPriorityRequest([FromBody] JsonElement requestBody, [FromHeader(Name = "X-JE-Priority-Context")] string? context)
         {
-            var result = await ProxyJellyseerrRequest("/api/v1/request", HttpMethod.Post, requestBody.ToString());
+            if (string.IsNullOrEmpty(context) || requestBody.ValueKind != JsonValueKind.Object
+                || !requestBody.TryGetProperty("mediaType", out var type) || type.ValueKind != JsonValueKind.String
+                || type.GetString() != "movie"
+                || !requestBody.TryGetProperty("is4k", out var is4k)
+                || is4k.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return BadRequest(new { code = "invalid_priority_request" });
+
+            int? selectedServerId = null;
+            if (requestBody.TryGetProperty("serverId", out var serverId))
+            {
+                if (serverId.ValueKind != JsonValueKind.Number || !serverId.TryGetInt32(out var id))
+                    return BadRequest(new { code = "invalid_priority_server" });
+                selectedServerId = id;
+            }
+            // Revalidate the authenticated capability and selected category at
+            // click time. The context must still name the same config epoch.
+            var capabilityResult = await GetMovieRequestPriorityCore(selectedServerId, is4k.GetBoolean());
+            if (capabilityResult is not OkObjectResult capabilityOk || capabilityOk.Value == null)
+                return capabilityResult;
+            var capability = JsonSerializer.SerializeToElement(capabilityOk.Value);
+            if (!capability.TryGetProperty("movieRequestPriority", out var priority)
+                || priority.ValueKind != JsonValueKind.Object
+                || !priority.TryGetProperty("context", out var currentContext)
+                || currentContext.GetString() != context
+                || !priority.TryGetProperty(is4k.GetBoolean() ? "canRequest4k" : "canRequestStandard", out var permitted)
+                || permitted.ValueKind != JsonValueKind.True
+                || !priority.TryGetProperty("availableResolutions", out var categories)
+                || categories.ValueKind != JsonValueKind.Array
+                || !categories.EnumerateArray().Any(category => category.GetString() == (is4k.GetBoolean() ? "4k" : "standard"))
+                || (is4k.GetBoolean() && JellyfinEnhanced.Instance?.Configuration?.JellyseerrEnable4KRequests != true))
+                return Conflict(new { code = "priority_context_changed", message = "Request settings changed. Refresh and try again." });
+            return await JellyseerrRequestCore(requestBody, context, is4k.GetBoolean());
+        }
+
+        private async Task<IActionResult> JellyseerrRequestCore(JsonElement requestBody, string? priorityContext, bool priorityIs4k)
+        {
+            var result = await ProxyJellyseerrRequest("/api/v1/request", HttpMethod.Post, requestBody.ToString(), priorityContext, priorityIs4k);
 
             // Auto-on-request Spoiler Guard pending — best-effort, never blocks
             // the request. Gated by SpoilerBlurEnabled + SpoilerAutoEnableOnSeerrRequest.

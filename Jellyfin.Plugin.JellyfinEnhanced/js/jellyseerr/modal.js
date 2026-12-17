@@ -559,7 +559,7 @@
                 // to the default and drops the profile, folder and tags picked here), so list only those.
                 // With none for this mode, keep the whole list as before.
                 const modeServers = is4k === undefined ? data.servers : data.servers.filter(server => !!server.is4k === !!is4k);
-                const sortedServers = [...(modeServers.length ? modeServers : data.servers)].sort((a, b) =>
+                const sortedServers = [...(modeServers.length || options?.strictResolution ? modeServers : data.servers)].sort((a, b) =>
                     (a.name || '').localeCompare(b.name || ''));
 
                 sortedServers.forEach(server => {

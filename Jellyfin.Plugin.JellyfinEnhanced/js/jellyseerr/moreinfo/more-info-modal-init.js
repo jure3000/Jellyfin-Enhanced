@@ -26,15 +26,17 @@
  */
 moreInfoModal.open = async function(tmdbId, mediaType) {
     const generation = ++openGeneration;
+    const sessionEpoch = JE.session?.getEpoch?.();
+    const currentSession = () => mediaType !== 'movie' || sessionEpoch === undefined || JE.session?.isCurrent?.(sessionEpoch) === true;
     // Opening another title while the modal is open keeps the original opener.
     if (!state.currentModal || state.currentModal._isClosing) restoreFocus = JE.core?.ui?.rememberFocus?.();
     try {
         // Fetch details first so the modal can open immediately
         const data = await internal.fetchMediaDetails(tmdbId, mediaType);
-        if (generation !== openGeneration) return;
+        if (generation !== openGeneration || !currentSession()) return;
         // The streaming row follows the user's Seerr streaming region (cached after the first open).
         if (JE?.pluginConfig?.ElsewhereUseSeerrRegion) await JE.jellyseerrAPI?.getStreamingRegion?.();
-        if (generation !== openGeneration) return;
+        if (generation !== openGeneration || !currentSession()) return;
         if (!data) {
             internal.showError('Failed to load media information');
             return;
@@ -70,7 +72,7 @@ moreInfoModal.open = async function(tmdbId, mediaType) {
                 // Silently fail; modal is already shown without ratings
             });
     } catch (error) {
-        if (generation !== openGeneration) return;
+        if (generation !== openGeneration || !currentSession()) return;
         console.error('Error opening more info modal:', error);
         internal.showError('Failed to load media information');
     }
@@ -203,6 +205,38 @@ function showModal(data, mediaType) {
         internal.enrichSeasonCardsWithJellyfinLinks(data, modal);
     }
 
+    // A movie priority submission can originate in the advanced dialog or a
+    // different card. Refresh real Seerr state; never invent a fallback status.
+    if (mediaType === 'movie') {
+        const handleMovieRequest = async (e) => {
+            const epoch = JE.session?.getEpoch?.();
+            const currentSession = () => epoch === undefined || JE.session?.isCurrent?.(epoch) === true;
+            if ((e.type === 'jellyseerr-media-requested' && !e.detail?.priorityMode)
+                || String(e.detail?.tmdbId) !== String(data.id)) return;
+            if (state.currentModal !== modal || modal._isClosing) return;
+            if (e.type === 'jellyseerr-media-requested') {
+                modal.querySelectorAll('[data-je-priority-resolution]').forEach(button => {
+                    if (button.dataset.jePriorityResolution === (e.detail.is4k ? '4k' : 'standard')) button.disabled = true;
+                });
+            }
+            try {
+                const fresh = await internal.fetchMediaDetails(data.id, 'movie');
+                if (state.currentModal !== modal || modal._isClosing || !currentSession() || !fresh?.mediaInfo) return;
+                data.mediaInfo = fresh.mediaInfo;
+                data.jeMoviePriority = fresh.jeMoviePriority;
+                internal.renderActions(data, mediaType);
+            } catch (_) {
+                // Preserve the last known state; a failed refresh says nothing about the POST.
+            }
+        };
+        document.addEventListener('jellyseerr-media-requested', handleMovieRequest);
+        document.addEventListener('jellyseerr-priority-refresh', handleMovieRequest);
+        modal._cleanupMovieListener = () => {
+            document.removeEventListener('jellyseerr-media-requested', handleMovieRequest);
+            document.removeEventListener('jellyseerr-priority-refresh', handleMovieRequest);
+        };
+    }
+
     // Listen for TV season requests to update status
     if (mediaType === 'tv') {
         const handleTvRequest = async (e) => {
@@ -311,6 +345,9 @@ function closeCurrentModal() {
         state.currentModal._isClosing = true;
 
         // Clean up TV request listener if exists
+        if (state.currentModal._cleanupMovieListener) {
+            state.currentModal._cleanupMovieListener();
+        }
         if (state.currentModal._cleanupTvListener) {
             state.currentModal._cleanupTvListener();
         }

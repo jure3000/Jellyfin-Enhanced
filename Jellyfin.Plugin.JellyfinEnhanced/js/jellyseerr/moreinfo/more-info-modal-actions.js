@@ -406,6 +406,17 @@ function drawActions(data, mediaType) {
         const bars = internal.buildDownloadBars(downloads, downloads4k);
         if (bars && downloadsMount) downloadsMount.appendChild(bars);
 
+        if (data.jeMoviePriority && actionMount) {
+            const priorityActions = JE.seerrStatus.moviePriorityActions(data.jeMoviePriority, mediaInfo, show4k);
+            if (priorityActions !== null && JE.jellyseerrUI?.renderPriorityMovieButton) {
+                const placeholder = document.createElement('button');
+                actionMount.appendChild(placeholder);
+                JE.jellyseerrUI.renderPriorityMovieButton(placeholder, data, data.jeMoviePriority, priorityActions);
+                maybeRenderMoreInfoQuotaChip(actionMount, 'movie');
+                return;
+            }
+        }
+
         const effectiveMovieStatus = JE.seerrStatus.effectiveMediaStatus(status, jellyfinMediaId);
         const effectiveMovieStatus4k = JE.seerrStatus.effectiveMediaStatus(status4k, jellyfinMediaId4k);
 

@@ -19,17 +19,20 @@
      * @param {string} title - Display title of the movie.
      * @param {Object|null} searchResultItem - Original search result data.
      */
-    ui.showMovieRequestModal = async function(tmdbId, title, searchResultItem, is4k = false) {
+    ui.showMovieRequestModal = async function(tmdbId, title, searchResultItem, is4k = false, priorityContext = null) {
         const { create, createAdvancedOptionsHTML, populateAdvancedOptions } = JE.jellyseerrModal;
         const { requestMedia, fetchAdvancedRequestData, fetchUserQuota } = JE.jellyseerrAPI;
+        const epoch = JE.session?.getEpoch?.();
+        const currentSession = () => epoch === undefined || JE.session?.isCurrent?.(epoch) === true;
 
         const bodyHtml = JE.jellyseerrModal.autoApproveNoticeHTML('movie', is4k) + createAdvancedOptionsHTML('movie', { showUser: JE.jellyseerrAPI.canSetRequestUser?.() });
         const { modalElement, show } = create({
             title: JE.t('jellyseerr_modal_title_movie'),
-            subtitle: title,
+            subtitle: priorityContext ? `${title} — ${JE.t(is4k ? 'jellyseerr_btn_request_4k' : 'jellyseerr_btn_request_standard')}` : title,
             bodyHtml,
             backdropPath: searchResultItem?.backdropPath,
             onSave: async (modalEl, requestBtn, closeFn) => {
+                if (priorityContext && !currentSession()) { closeFn(); return; }
                 const settings = JE.jellyseerrModal.readAdvancedOptions(modalEl, 'movie');
                 if (!settings) {
                     JE.toast(JE.t('jellyseerr_modal_toast_options_missing'), 3000);
@@ -40,12 +43,23 @@
                 requestBtn.innerHTML = `${JE.t('jellyseerr_modal_requesting')}<span class="jellyseerr-button-spinner"></span>`;
 
                 try {
-                    await requestMedia(tmdbId, 'movie', settings, is4k, searchResultItem);
+                    await requestMedia(tmdbId, 'movie', settings, is4k, searchResultItem, null, priorityContext);
+                    if (priorityContext && !currentSession()) { closeFn(); return; }
                     // requestMedia announced the request, and the results page marks the matching card
                     // (4K or not, movie or show) from that, so nothing is updated by hand here.
                     closeFn();
                 } catch (error) {
+                    if (priorityContext && !currentSession()) { closeFn(); return; }
                     await internal.handleRequestError(error, 'movie', requestBtn, JE.t('jellyseerr_modal_request'));
+                    if (priorityContext) {
+                        try {
+                            const fresh = await JE.jellyseerrAPI.fetchMovieDetails(tmdbId, { skipCache: true });
+                            if (currentSession() && fresh?.mediaInfo) {
+                                ui.updateJellyseerrResults?.([{ ...searchResultItem, ...fresh, mediaType: 'movie' }], true, true);
+                            }
+                        } catch (_) { /* Preserve last known state; no automatic retry. */ }
+                        if (currentSession()) document.dispatchEvent(new CustomEvent('jellyseerr-priority-refresh', { detail: { tmdbId: String(tmdbId) } }));
+                    }
                 }
             }
         });
@@ -64,7 +78,7 @@
 
         try {
             const data = await fetchAdvancedRequestData('movie');
-            populateAdvancedOptions(modalElement, data, 'movie', is4k);
+            populateAdvancedOptions(modalElement, data, 'movie', is4k, undefined, { strictResolution: !!priorityContext });
         } catch (error) {
             console.error(`${logPrefix} Failed to load advanced options:`, error);
             JE.toast(JE.t('jellyseerr_err_load_server_options'), 3000);

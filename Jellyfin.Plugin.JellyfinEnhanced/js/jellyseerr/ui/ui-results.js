@@ -62,8 +62,24 @@
     }
 
     document.addEventListener('jellyseerr-media-requested', (e) => {
-        const { tmdbId, mediaType, is4k } = e.detail || {};
+        const { tmdbId, mediaType, is4k, priorityMode } = e.detail || {};
         if (!tmdbId || !mediaType) return;
+        if (priorityMode && mediaType === 'movie') {
+            // Priority order is not fixed: identify the chosen resolution rather
+            // than assuming that 4K is always the arrow or standard is the main.
+            document.querySelectorAll('.jellyseerr-card [data-je-priority-resolution]').forEach(button => {
+                if (button.dataset.tmdbId !== String(tmdbId)
+                    || button.dataset.jePriorityResolution !== (is4k ? '4k' : 'standard')) return;
+                button.disabled = true;
+                if (button.classList.contains('jellyseerr-split-arrow')) {
+                    button.title = JE.t('jellyseerr_btn_requested');
+                    button.setAttribute('aria-label', button.title);
+                } else {
+                    button.textContent = JE.t('jellyseerr_btn_requested');
+                }
+            });
+            return;
+        }
         markCardRequested(String(tmdbId), mediaType, is4k);
     });
 
