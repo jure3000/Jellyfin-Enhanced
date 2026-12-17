@@ -428,6 +428,19 @@
         badge.title = `Part of ${item.collection.name || 'collection'}`;
         container.appendChild(badge);
     }
+    function setMoviePriorityBadge(card, item) {
+        const media = item.mediaInfo;
+        if (!media) return setStatusBadge(card, item);
+        const M = JE.seerrStatus.MEDIA;
+        const combined = media.status === M.BLOCKED ? M.BLOCKED :
+            [M.AVAILABLE, M.PROCESSING, M.PENDING, M.PARTIALLY_AVAILABLE, M.DELETED]
+                .find(status => status === media.status || status === media.status4k) ?? media.status;
+        setStatusBadge(card, { ...item, mediaInfo: { ...media, status: combined } });
+        const badge = card.querySelector('.jellyseerr-status-badge');
+        if (badge) badge.title = combined === media.status4k && combined !== media.status ? '4K' : '';
+    }
+
+    internal.setMoviePriorityBadge = setMoviePriorityBadge;
     internal.setStatusBadge = setStatusBadge;
     internal.fetchProviderIcons = fetchProviderIcons;
     internal.isSafeTmdbImagePath = isSafeTmdbImagePath;

@@ -62,9 +62,13 @@
     }
 
     document.addEventListener('jellyseerr-media-requested', (e) => {
-        const { tmdbId, mediaType, is4k, priorityMode } = e.detail || {};
+        const { tmdbId, mediaType, is4k, priorityMode, requestStatus } = e.detail || {};
         if (!tmdbId || !mediaType) return;
         if (priorityMode && mediaType === 'movie') {
+            if (internal.syncPriorityCards && requestStatus != null) {
+                internal.syncPriorityCards(tmdbId, is4k, requestStatus);
+                return;
+            }
             // Priority order is not fixed: identify the chosen resolution rather
             // than assuming that 4K is always the arrow or standard is the main.
             document.querySelectorAll('.jellyseerr-card [data-je-priority-resolution]').forEach(button => {
@@ -478,7 +482,10 @@
             const newMediaInfo = newItem.mediaInfo;
             if (JSON.stringify(oldMediaInfo) !== JSON.stringify(newMediaInfo)) {
                 console.log(`${logPrefix} Status change detected for TMDB ID ${tmdbId}. Updating button.`);
-                internal.configureRequestButton(button, newItem, isJellyseerrActive, jellyseerrUserFound);
+                const currentItem = mediaType === 'movie'
+                    ? (internal.updatePriorityCardItem?.(button.closest('.jellyseerr-card'), newItem) || newItem)
+                    : newItem;
+                internal.configureRequestButton(button, currentItem, isJellyseerrActive, jellyseerrUserFound);
 
                 // If the popover for this item is currently visible, update it
                 if (state.jellyseerrHoverPopover &&

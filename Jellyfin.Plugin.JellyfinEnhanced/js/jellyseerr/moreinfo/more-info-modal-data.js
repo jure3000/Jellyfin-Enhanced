@@ -93,7 +93,15 @@ async function fetchMediaDetails(tmdbId, mediaType) {
         }
 
         if (data && mediaType === 'movie' && JE.jellyseerrAPI?.fetchMoviePriority) {
-            const priority = await JE.jellyseerrAPI.fetchMoviePriority();
+            let priority = null;
+            try {
+                priority = await JE.jellyseerrAPI.fetchMoviePriority();
+            } catch (error) {
+                // The optional capability must not discard valid movie details.
+                // A genuinely unlinked or denied user is not granted a fallback.
+                const status = await (JE.jellyseerrAPI.checkUserStatusFresh?.() ?? JE.jellyseerrAPI.checkUserStatus());
+                if (!status?.active || !status?.userFound) throw error;
+            }
             // In active mode raw Seerr status is authoritative: a shared or
             // absent Jellyfin id does not mean the 4K category is unavailable.
             if (JE.seerrStatus.moviePriorityActions(priority, data?.mediaInfo, !!JE.pluginConfig.JellyseerrEnable4KRequests) !== null

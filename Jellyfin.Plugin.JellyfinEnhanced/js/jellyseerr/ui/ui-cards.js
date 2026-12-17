@@ -509,6 +509,76 @@
      * @param {boolean} jellyseerrUserFound - If the current user is linked.
      * @returns {HTMLElement} - Card element.
      */
+    function setCardPriorityBadge(card, active) {
+        const state = cardStates.get(card);
+        if (!state) return;
+        state.priorityActive = active;
+        if (active) internal.setMoviePriorityBadge(card, state.item);
+        else {
+            internal.setStatusBadge(card, state.item);
+            const badge = card.querySelector('.jellyseerr-status-badge');
+            if (badge) badge.title = '';
+        }
+    }
+    internal.setCardPriorityBadge = setCardPriorityBadge;
+
+    function refreshPriorityBadge(card, state) {
+        if (state.item.mediaType !== 'movie' || !state.isJellyseerrActive || !state.jellyseerrUserFound || !JE.jellyseerrAPI?.fetchMoviePriority) return;
+        const epoch = JE.session?.getEpoch?.();
+        const snapshot = JSON.stringify(state.item.mediaInfo || null);
+        const token = state.badgeToken = {};
+        JE.jellyseerrAPI.fetchMoviePriority().then(capability => {
+            // Prebuilt rows wait in a fragment before insertion. Released cards
+            // have neither a connected root nor a fragment and must be ignored.
+            const root = card.getRootNode();
+            const inPrebuild = root instanceof DocumentFragment && !root.host;
+            if (state.badgeToken !== token || (!card.isConnected && !inPrebuild) || cardStates.get(card) !== state
+                || (epoch !== undefined && JE.session?.isCurrent?.(epoch) !== true)
+                || JSON.stringify(state.item.mediaInfo || null) !== snapshot) return;
+            const valid = JE.seerrStatus.moviePriorityActions(capability, state.item.mediaInfo, !!JE.pluginConfig?.JellyseerrEnable4KRequests) !== null
+                && typeof capability?.context === 'string' && !!capability.context;
+            setCardPriorityBadge(card, valid);
+        }).catch(() => { /* Keep stock badge when capability cannot be read. */ });
+    }
+
+    function syncPriorityCards(tmdbId, is4k, requestStatus) {
+        const R = JE.seerrStatus.REQUEST, M = JE.seerrStatus.MEDIA;
+        if (![R.PENDING, R.APPROVED, R.COMPLETED].includes(requestStatus)) return;
+        document.querySelectorAll('.jellyseerr-card').forEach(card => {
+            const state = cardStates.get(card);
+            if (!state || state.item.mediaType !== 'movie' || String(state.item.id) !== String(tmdbId)) return;
+            const media = state.item.mediaInfo || (state.item.mediaInfo = {});
+            const field = is4k ? 'status4k' : 'status';
+            // Acknowledgement is not availability. Preserve existing activity and
+            // never rewrite the other resolution's state.
+            if (!media[field] || media[field] === M.UNKNOWN || media[field] === M.DELETED)
+                media[field] = requestStatus === R.PENDING ? M.PENDING : M.PROCESSING;
+            (state.confirmedPriority || (state.confirmedPriority = {}))[field] = media[field];
+            if (state.priorityActive) internal.setMoviePriorityBadge(card, state.item);
+            else refreshPriorityBadge(card, state);
+            const button = state.overview?.querySelector('.jellyseerr-request-button');
+            if (button) internal.configureRequestButton(button, state.item, state.isJellyseerrActive, state.jellyseerrUserFound);
+        });
+    }
+    internal.syncPriorityCards = syncPriorityCards;
+    internal.updatePriorityCardItem = (card, item) => {
+        const state = cardStates.get(card);
+        if (!state || item.mediaType !== 'movie') return item;
+        let updated = item;
+        if (state.confirmedPriority) {
+            const M = JE.seerrStatus.MEDIA;
+            const media = { ...item.mediaInfo };
+            for (const [field, confirmed] of Object.entries(state.confirmedPriority)) {
+                if (!media[field] || media[field] === M.UNKNOWN || media[field] === M.DELETED) media[field] = confirmed;
+                else delete state.confirmedPriority[field];
+            }
+            updated = { ...item, mediaInfo: media };
+        }
+        state.item = updated;
+        refreshPriorityBadge(card, state);
+        return updated;
+    };
+
     function createJellyseerrCard(item, isJellyseerrActive, jellyseerrUserFound) {
         const ctx = getBatchContext();
         // Collections have no year or rating: show just the Seerr icon instead of N/A.
@@ -618,6 +688,7 @@
             tapNavigatedAt: 0
         });
 
+        refreshPriorityBadge(card, cardStates.get(card));
         return card;
     }
 

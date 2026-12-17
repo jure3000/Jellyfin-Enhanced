@@ -47,8 +47,11 @@
         const epoch = moviePriorityEpoch;
         const flight = get('/movie-request-priority', { skipCache: true, skipRetry: true })
             .then(result => result?.movieRequestPriority || null)
-            .catch(error => {
-                if (error?.status === 401 || error?.status === 403) throw error;
+            .catch(async error => {
+                if (error?.status === 401 || error?.status === 403) {
+                    const status = await get('/user-status', { skipCache: true, skipRetry: true });
+                    if (!status?.active || !status?.userFound) throw error;
+                }
                 return null;
             })
             .then(result => {
@@ -218,9 +221,9 @@
      * @param {'movie'|'tv'} mediaType
      * @param {boolean} is4k
      */
-    function emitMediaRequested(tmdbId, mediaType, is4k = false, priorityMode = false) {
+    function emitMediaRequested(tmdbId, mediaType, is4k = false, priorityMode = false, requestStatus = null) {
         document.dispatchEvent(new CustomEvent('jellyseerr-media-requested', {
-            detail: { tmdbId: String(tmdbId), mediaType: String(mediaType || '').toLowerCase(), is4k: !!is4k, ...(priorityMode ? { priorityMode: true } : {}) }
+            detail: { tmdbId: String(tmdbId), mediaType: String(mediaType || '').toLowerCase(), is4k: !!is4k, ...(priorityMode ? { priorityMode: true, requestStatus } : {}) }
         }));
 
         if (String(mediaType || '').toLowerCase() === 'tv') {
@@ -229,6 +232,8 @@
             }));
         }
     }
+
+    api.checkUserStatusFresh = () => get('/user-status', { skipCache: true, skipRetry: true });
 
     /**
      * Checks if the Seerr server is active and if the current user is linked.
@@ -718,7 +723,7 @@
         // Add to watchlist after successful request
         if (result) {
             invalidateRequestCaches(tmdbId, mediaType);
-            emitMediaRequested(tmdbId, mediaType, is4k, !!priorityContext && mediaType === 'movie');
+            emitMediaRequested(tmdbId, mediaType, is4k, !!priorityContext && mediaType === 'movie', result.status);
             JE.helpers.trackUsage('seerr.request_submitted');
             try {
                 await api.addToWatchlist(tmdbId, mediaType);

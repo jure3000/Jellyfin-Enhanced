@@ -35,7 +35,22 @@
         // Results can refresh the same button with new data or a new user status.
         // Remove the old closure so one click cannot submit twice or use stale media.
         priorityRenders.delete(button);
+        if (item.mediaType === 'movie') {
+            const group = button.closest('.jellyseerr-button-group');
+            if (group && group.contains(button)) {
+                const popup = state.active4KPopup?.jeSourceGroup === group ? state.active4KPopup : null;
+                const focused = group.contains(document.activeElement) || !!popup?.contains(document.activeElement);
+                const focusTarget = group.closest('.jellyseerr-card')?.querySelector('.jellyseerr-poster-image');
+                if (focused && focusTarget) focusTarget.focus();
+                if (popup) internal.hide4KPopup();
+                const replacement = button.cloneNode(false);
+                group.replaceWith(replacement);
+                button = replacement;
+                if (focused && !focusTarget) button.focus();
+            }
+        }
         button.hidden = false;
+        delete button.dataset.jePriorityResolution;
         const previousHandler = requestHandlers.get(button);
         if (previousHandler) {
             button.removeEventListener('click', previousHandler);
@@ -85,22 +100,15 @@
             if (priorityRenders.get(button) !== token || !button.parentNode || !isCurrentSession()) return;
             const actions = JE.seerrStatus.moviePriorityActions(capability, item.mediaInfo, !!JE.pluginConfig.JellyseerrEnable4KRequests);
             if (actions === null || typeof capability?.context !== 'string' || !capability.context) {
+                const card = button.closest('.jellyseerr-card');
+                if (card) internal.setCardPriorityBadge?.(card, false);
                 const priorGroup = button.closest('[data-je-priority-group]');
                 if (priorGroup) priorGroup.replaceWith(button);
                 configureMovieButton(button, item);
                 return;
             }
             const card = button.closest('.jellyseerr-card');
-            if (card && item.mediaInfo) {
-                const media = item.mediaInfo;
-                const M = JE.seerrStatus.MEDIA;
-                const combined = media.status === M.BLOCKED ? M.BLOCKED :
-                    [M.AVAILABLE, M.PROCESSING, M.PENDING, M.PARTIALLY_AVAILABLE, M.DELETED]
-                        .find(status => status === media.status || status === media.status4k) ?? media.status;
-                internal.setStatusBadge(card, { ...item, mediaInfo: { ...media, status: combined } });
-                const badge = card.querySelector('.jellyseerr-status-badge');
-                if (badge) badge.title = combined === media.status4k && combined !== media.status ? '4K' : '';
-            }
+            if (card && item.mediaInfo) internal.setCardPriorityBadge?.(card, true);
             renderPriorityMovieButton(button, item, capability, actions);
         }).catch(() => {
             // An error while rendering an active capability must not expose a
