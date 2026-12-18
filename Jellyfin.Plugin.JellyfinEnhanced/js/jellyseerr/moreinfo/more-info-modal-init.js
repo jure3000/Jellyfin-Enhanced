@@ -214,11 +214,26 @@ function showPhone(modal, tile) {
 
 // One child (trailer or QR) owns dismissal and focus per More Info modal.
 let activeChildDialog = null;
+// In-memory fallback keeps each user's choice when storage is denied.
+const clipPreferences = Object.create(null);
 
 function openClip(modal, tile) {
     if (activeChildDialog || state.currentModal !== modal || modal._isClosing || !JE.core.ui.isTvLayout()) return;
-    const videoId = tile.dataset.video;
-    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId || '')) return;
+    const tiles = Array.from(modal.querySelectorAll('button.trailer-item'))
+        .filter(item => /^[A-Za-z0-9_-]{11}$/.test(item.dataset.video || ''));
+    let index = tiles.indexOf(tile);
+    if (index < 0) return;
+    // Same origin/client and Jellyfin user; never synced to another device.
+    const preferenceKey = JE.session?.userScopedKey?.('JE_tv_clip_auto_next') ||
+        `JE_tv_clip_auto_next:${window.ApiClient?.getCurrentUserId?.() || 'anonymous'}`;
+    let preference = clipPreferences[preferenceKey];
+    if (preference === undefined) {
+        try {
+            const saved = localStorage.getItem(preferenceKey);
+            preference = saved === 'false' ? false : true;
+        } catch (_) { preference = true; }
+        clipPreferences[preferenceKey] = preference;
+    }
     const overlay = modal.querySelector('.modal-overlay');
     const panel = document.createElement('section');
     panel.className = 'je-tv-clip';
@@ -230,6 +245,41 @@ function openClip(modal, tile) {
     const screen = document.createElement('div');
     screen.className = 'je-clip-screen';
     const controls = document.createElement('div');
+    controls.className = 'je-clip-controls';
+    const playButton = document.createElement('button');
+    playButton.type = 'button';
+    playButton.className = 'je-clip-play';
+    playButton.textContent = JE.t('tv_clip_play');
+    let previous, next, autoNext;
+    if (tiles.length > 1) {
+        previous = document.createElement('button');
+        next = document.createElement('button');
+        for (const [button, key, path] of [[previous, 'tv_clip_previous', 'M6 5h2v14H6zm3 7 9-7v14z'], [next, 'tv_clip_next', 'M16 5h2v14h-2zM6 5l9 7-9 7z']]) {
+            button.type = 'button';
+            button.title = JE.t(key);
+            button.setAttribute('aria-label', JE.t(key));
+            button.innerHTML = `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${path}"/></svg>`;
+        }
+        previous.className = 'je-clip-prev';
+        next.className = 'je-clip-next';
+        previous.onclick = () => navigate(index - 1);
+        next.onclick = () => navigate(index + 1);
+        controls.appendChild(previous);
+    }
+    controls.appendChild(playButton);
+    if (next) {
+        controls.appendChild(next);
+        const label = document.createElement('label');
+        autoNext = document.createElement('input');
+        autoNext.type = 'checkbox';
+        autoNext.checked = preference;
+        autoNext.onchange = () => {
+            clipPreferences[preferenceKey] = autoNext.checked;
+            try { localStorage.setItem(preferenceKey, String(autoNext.checked)); } catch (_) { /* Keep the in-memory choice. */ }
+        };
+        label.append(autoNext, document.createTextNode(JE.t('tv_clip_auto_next')));
+        controls.appendChild(label);
+    }
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'je-clip-close';
@@ -238,8 +288,9 @@ function openClip(modal, tile) {
     panel.append(status, screen, controls);
     overlay.style.display = 'none';
     modal.appendChild(panel);
-    let player, poll, deadline, script, blurTimer;
-    let finished = false;
+    let finished = false, generation = 0, completed = false, readyStarted = false, playing = false;
+    let player, poll, monitor, deadline, script, scriptError, blurTimer;
+    let invalidateProgress = () => {};
     const owner = activeChildDialog = { dismiss };
     const current = () => activeChildDialog === owner && !finished;
     const busy = () => document.querySelector('.youtubePlayerContainer') ||
@@ -247,14 +298,22 @@ function openClip(modal, tile) {
 
     function release() {
         finished = true;
-        clearInterval(poll);
-        clearTimeout(deadline);
+        releasePlayer();
         clearTimeout(blurTimer);
-        script?.removeEventListener('error', networkError);
-        try { player?.destroy(); } catch (_) { /* A partial iframe can already be detached. */ }
-        player = null;
-        screen.textContent = '';
         screen.hidden = true;
+    }
+    function releasePlayer() {
+        generation++;
+        clearInterval(poll);
+        clearInterval(monitor);
+        monitor = null;
+        invalidateProgress = () => {};
+        clearTimeout(deadline);
+        script?.removeEventListener('error', scriptError);
+        const old = player;
+        player = null;
+        try { old?.destroy(); } catch (_) { /* A partial iframe can already be detached. */ }
+        screen.textContent = '';
     }
     function dismiss(focus = tile) {
         if (activeChildDialog !== owner) return;
@@ -277,6 +336,7 @@ function openClip(modal, tile) {
     }
     function onKey(e) {
         e.stopImmediatePropagation();
+
         if (JE.core.ui.isTvBackKey(e)) {
             e.preventDefault();
             JE.core.ui.swallowTvBack();
@@ -286,7 +346,7 @@ function openClip(modal, tile) {
             if (!e.repeat && controls.contains(document.activeElement)) document.activeElement.click();
         } else if (e.key === 'Tab' || e.key?.startsWith('Arrow')) {
             e.preventDefault();
-            const buttons = Array.from(controls.children);
+            const buttons = Array.from(controls.querySelectorAll('button:not(:disabled), input:not(:disabled)'));
             const step = e.shiftKey || e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1;
             buttons[(buttons.indexOf(document.activeElement) + step + buttons.length) % buttons.length].focus();
         }
@@ -306,7 +366,7 @@ function openClip(modal, tile) {
         controls.textContent = '';
         controls.appendChild(close);
         close.focus();
-        const other = Array.from(modal.querySelectorAll('button.trailer-item')).find(b => b.dataset.video !== videoId);
+        const other = tiles.find(b => b !== tiles[index]);
         if (other) action(JE.t('tv_clip_other'), () => dismiss(other));
     }
     function networkError() {
@@ -315,55 +375,156 @@ function openClip(modal, tile) {
     }
     function arm() {
         clearTimeout(deadline);
-        deadline = setTimeout(networkError, 15000);
+        const token = generation;
+        deadline = setTimeout(() => { if (current() && generation === token) networkError(); }, 15000);
+    }
+    function updateControls() {
+        if (previous) {
+            const focused = document.activeElement;
+            const losesFocus = (focused === previous && index === 0) ||
+                (focused === next && index === tiles.length - 1);
+            previous.disabled = index === 0;
+            next.disabled = index === tiles.length - 1;
+            if (losesFocus) close.focus();
+        }
+        playButton.textContent = JE.t(playing ? 'tv_clip_pause' : 'tv_clip_play');
+    }
+    function navigate(to) {
+        if (!current() || to < 0 || to >= tiles.length) return;
+        releasePlayer();
+        index = to;
+        panel.setAttribute('aria-label', tiles[index].title || 'YouTube');
+        completed = false;
+        readyStarted = false;
+        playing = false;
+        if (document.activeElement === playButton) close.focus();
+        playButton.disabled = true;
+        status.textContent = JE.t('tv_clip_loading');
+        updateControls();
+        if (busy()) return fail(JE.t('tv_clip_busy'));
+        arm();
+        load();
+    }
+    function finish(token) {
+        if (!current() || token !== generation || completed) return;
+        completed = true;
+        releasePlayer();
+        playing = false;
+        playButton.disabled = false;
+        status.textContent = '';
+        updateControls();
+        if (autoNext?.checked && index + 1 < tiles.length) navigate(index + 1);
+    }
+    function startMonitor(token) {
+        if (monitor) return;
+        let lastState, lastPosition, referenceDuration, progress = 0, idle = 0;
+        invalidateProgress = () => { progress = 0; idle = 0; lastPosition = undefined; referenceDuration = undefined; };
+        monitor = setInterval(() => {
+            if (!current() || generation !== token || !player) return;
+            let stateValue, position, duration;
+            try { stateValue = player.getPlayerState?.(); } catch (_) { /* Getter unavailable. */ }
+            try { position = player.getCurrentTime?.(); } catch (_) { /* Getter unavailable. */ }
+            try { duration = player.getDuration?.(); } catch (_) { /* Getter unavailable. */ }
+            if (stateValue === 0) return finish(token);
+            // ENDED is authoritative, but some embeds reset near the end without it.
+            // An intentional in-frame seek from near the end to the start can resemble a reset.
+            const valid = Number.isFinite(position) && position >= 0 &&
+                Number.isFinite(duration) && duration > 2 && position <= duration + 0.25;
+            const stable = valid && Number.isFinite(referenceDuration) && Math.abs(duration - referenceDuration) <= 0.25;
+            const active = stateValue === 1 || stateValue === 3;
+            const delta = position - lastPosition;
+            if (stable && active && progress >= 2 && idle <= 6 &&
+                lastPosition >= duration - 2 && position <= 2 && delta < -1.5)
+                return finish(token);
+            if (!stable || !active || delta < -0.05 || delta > 1.5) {
+                progress = 0;
+                idle = 0;
+            } else if (delta >= 0.05 && (stateValue === 1 || lastState === 1)) {
+                progress = Math.min(progress + 1, 2);
+                idle = 0;
+            } else if (++idle > 6) {
+                progress = 0;
+            }
+            lastState = stateValue;
+            lastPosition = valid && active ? position : undefined;
+            if (!stable || !active) referenceDuration = valid && active ? duration : undefined;
+        }, 500);
     }
     function blocked() {
         if (!current()) return;
+
         clearTimeout(deadline);
+        playing = false;
+        playButton.disabled = false;
         status.textContent = JE.t('tv_clip_blocked');
-        if (controls.children.length > 1) controls.firstChild.remove();
-        action(JE.t('tv_clip_play'), play);
+        updateControls();
     }
     function play() {
         if (!current()) return;
+        if (completed) return navigate(index);
         arm();
+
         try { player.playVideo(); } catch (_) { networkError(); }
     }
+    playButton.onclick = () => {
+        if (playing) {
+            invalidateProgress();
+            try { player.pauseVideo(); } catch (_) { networkError(); }
+        } else play();
+    };
     function mount() {
         if (!current() || typeof window.YT?.Player !== 'function') return;
         clearInterval(poll);
+        script?.removeEventListener('error', scriptError);
         if (busy()) return fail(JE.t('tv_clip_busy'));
+        const token = generation;
+        const valid = () => current() && generation === token;
         const target = document.createElement('div');
         screen.appendChild(target);
         try {
             player = new window.YT.Player(target, {
-                videoId, width: '100%', height: '100%',
-                playerVars: {origin: location.origin, controls: 1, playsinline: 1, fs: 0},
+                videoId: tiles[index].dataset.video, width: '100%', height: '100%',
+                playerVars: {origin: location.origin, controls: 1, playsinline: 1, fs: 0, loop: 0},
                 events: {
-                    onReady: play,
-                    onAutoplayBlocked: blocked,
+                    onReady: () => {
+                        if (!valid() || completed) return;
+
+                        startMonitor(token);
+                        if (readyStarted) return;
+                        readyStarted = true;
+                        playButton.disabled = false;
+                        play();
+                    },
+                    onAutoplayBlocked: () => { if (valid() && !completed) blocked(); },
                     onStateChange: e => {
-                        if (!current()) return;
-                        if (e.data === 0) dismiss();
-                        if (e.data === 1 || e.data === 2) {
+                        if (!valid()) return;
+
+                        if (e.data === 2) invalidateProgress();
+                        if (e.data === 0) {
+                            finish(token);
+                        } else if (!completed && (e.data === 1 || e.data === 2)) {
                             clearTimeout(deadline);
                             status.textContent = '';
-                            if (controls.children.length > 1) controls.firstChild.remove();
-                            if (e.data === 1) action(JE.t('tv_clip_pause'), () => player.pauseVideo());
-                            else action(JE.t('tv_clip_play'), play);
-                            close.focus();
+                            playing = e.data === 1;
+                            if (playing) readyStarted = true;
+                            playButton.disabled = false;
+                            updateControls();
                         }
                     },
                     onError: e => {
+                        if (!valid()) return;
+
                         if (e.data === 101 || e.data === 150) fail(JE.t('tv_clip_denied'));
-                        else if (e.data === 153) fail(JE.t('tv_clip_unavailable'));
                         else fail(JE.t('tv_clip_unavailable'));
                     }
                 }
             });
             const frame = player.getIframe?.();
-            if (frame) frame.tabIndex = -1;
-        } catch (_) { networkError(); }
+            if (frame) {
+                frame.tabIndex = -1;
+
+            }
+        } catch (_) { if (valid()) networkError(); }
     }
     function load() {
         if (window.YT?.Player) return mount();
@@ -377,10 +538,14 @@ function openClip(modal, tile) {
             script.dataset.jeClip = '1';
             document.head.appendChild(script);
         }
-        script.addEventListener('error', networkError);
-        poll = setInterval(mount, 100);
+        const token = generation;
+        scriptError = () => { if (current() && generation === token) networkError(); };
+        script.addEventListener('error', scriptError);
+        poll = setInterval(() => { if (current() && generation === token) mount(); }, 100);
     }
     close.onclick = () => dismiss();
+    playButton.disabled = true;
+    updateControls();
     close.focus();
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', reclaim);
